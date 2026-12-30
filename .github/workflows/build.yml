@@ -1,4 +1,4 @@
-name: Build EBows
+name: Build Relics
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -14,16 +14,16 @@ jobs:
           gradle-version: '9.2.1'
       - name: Separar arquivo
         run: |
-          SRC=$(grep -rl --exclude-dir=.git --exclude-dir=.github '^package com.carlos.ebows' . | head -n 1 || true)
+          SRC=$(grep -rl --exclude-dir=.git --exclude-dir=.github '^package com.carlos.Relics' . | head -n 1 || true)
           if [ -z "$SRC" ]; then echo "Codigo nao encontrado"; exit 1; fi
           P=/tmp/p
-          J=$P/src/main/java/com/carlos/ebows
+          J=$P/src/main/java/com/carlos/Relics
           R=$P/src/main/resources
           mkdir -p $J $R
           tr -d '\r' < "$SRC" | awk -v p=$P -v r=$R -v j=$J '
             /^rootProject\.name/ {f=p"/settings.gradle"}
             /^plugins[ \t]*\{/ {f=p"/build.gradle"}
-            /^name: EBows/ {f=r"/plugin.yml"}
+            /^name: Relics/ {f=r"/plugin.yml"}
             /^# damage:/ {f=r"/config.yml"}
             /^package / {f=j"/parte" (++n) ".tmp"}
             f {print > f}'
@@ -36,5 +36,5 @@ jobs:
       - run: gradle -p /tmp/p clean build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: EBows
+          name: Relics
           path: /tmp/p/build/libs/*.jar
