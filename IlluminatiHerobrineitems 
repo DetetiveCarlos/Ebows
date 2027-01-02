@@ -1,0 +1,327 @@
+rootProject.name = "IlluminatiHerobrineitems"
+
+plugins { java }
+repositories { mavenCentral(); maven("https://repo.papermc.io/repository/maven-public/") }
+dependencies { compileOnly("io.papermc.paper:paper-api:26.3.build.+") }
+java { toolchain.languageVersion.set(JavaLanguageVersion.of(25)) }
+tasks.withType<JavaCompile> { options.encoding = "UTF-8" }
+
+name: IlluminatiHerobrineitems
+version: 1.0.0
+main: br.com.reliquias.ReliquiasPlugin
+api-version: '26.3'
+commands:
+  reliquia:
+    usage: /reliquia <jogador> <illuminati|espada|orador>
+    permission: reliquias.give
+permissions:
+  reliquias.give:
+    default: op
+
+illuminati:
+  cooldown-segundos: 7
+  duracao-efeitos-segundos: 10
+  efeitos: [blindness, slowness, weakness, nausea]
+espada:
+  alcance-raio: 100
+  cooldown-raio-segundos: 1
+  explosao:
+    potencia: 5.0
+    dano: 0.0
+    cooldown-segundos: 5
+    quebrar-blocos: false
+
+package br.com.reliquias;
+
+import java.time.Duration;
+import java.util.*;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.title.Title;
+import org.bukkit.*;
+import org.bukkit.command.*;
+import org.bukkit.entity.*;
+import org.bukkit.event.*;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.*;
+import org.bukkit.event.player.*;
+import org.bukkit.inventory.*;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.*;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Vector;
+
+public final class ReliquiasPlugin extends JavaPlugin implements Listener {
+    private NamespacedKey key;
+    private final Map<UUID, String> sneaking = new HashMap<>();
+    private final Map<String, Long> cooldowns = new HashMap<>();
+    private final Set<UUID> toggled = new HashSet<>();
+    private final Map<UUID, BukkitTask> temporary = new HashMap<>();
+    private final Map<UUID, Integer> stunned = new HashMap<>();
+    private boolean exploding;
+
+    @Override public void onEnable() {
+        saveDefaultConfig();
+        key = new NamespacedKey(this, "tipo");
+        getServer().getPluginManager().registerEvents(this, this);
+    }
+
+    @Override public void onDisable() {
+        for (Player p : Bukkit.getOnlinePlayers())
+            for (Player o : Bukkit.getOnlinePlayers()) o.showPlayer(this, p);
+    }
+
+    @Override public boolean onCommand(CommandSender s, Command c, String label, String[] a) {
+        if (a.length != 2) return false;
+        Player target = Bukkit.getPlayerExact(a[0]);
+        String type = a[1].toLowerCase(Locale.ROOT);
+        Material m = switch (type) {
+            case "illuminati" -> Material.ENDER_EYE;
+            case "espada" -> Material.NETHERITE_SWORD;
+            case "orador" -> Material.MUSIC_DISC_11;
+            default -> null;
+        };
+        if (target == null || m == null) return false;
+        ItemStack item = new ItemStack(m);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(Component.text(switch (type) {
+            case "illuminati" -> "Relíquia do Illuminati";
+            case "espada" -> "Espada do Herobrine";
+            default -> "Orador do Caos";
+        }, NamedTextColor.DARK_RED));
+        meta.getPersistentDataContainer().set(key, PersistentDataType.STRING, type);
+        meta.setUnbreakable(true);
+        meta.setEnchantmentGlintOverride(true);
+        item.setItemMeta(meta);
+        target.getInventory().addItem(item).values()
+              .forEach(rest -> target.getWorld().dropItem(target.getLocation(), rest));
+        return true;
+    }
+
+    private String type(ItemStack i) {
+        if (i == null || !i.hasItemMeta()) return null;
+        return i.getItemMeta().getPersistentDataContainer().get(key, PersistentDataType.STRING);
+    }
+
+    private String held(Player p) { return type(p.getInventory().getItemInMainHand()); }
+
+    private boolean ready(Player p, String ability, double seconds) {
+        String k = p.getUniqueId() + ability;
+        long now = System.currentTimeMillis();
+        if (now < cooldowns.getOrDefault(k, 0L)) return false;
+        cooldowns.put(k, now + (long) (seconds * 1000));
+        return true;
+    }
+
+    private void sound(int n) {
+        for (Player o : Bukkit.getOnlinePlayers())
+            o.playSound(o.getLocation(), "minecraft:ambient.cave", SoundCategory.MASTER, 1f, 1f);
+    }
+
+    private List<Player> others(Player p) {
+        List<Player> list = new ArrayList<>(Bukkit.getOnlinePlayers());
+        list.remove(p);
+        return list;
+    }
+
+    private void title(Player p, String text) {
+        p.showTitle(Title.title(Component.text(text, NamedTextColor.RED), Component.empty(),
+            Title.Times.times(Duration.ofMillis(300), Duration.ofSeconds(3), Duration.ofMillis(500))));
+    }
+
+    // ---------- gatilhos ----------
+    @EventHandler public void onClick(PlayerInteractEvent e) {
+        Player p = e.getPlayer();
+        if (isStunned(p)) { e.setCancelled(true); return; }
+        if (e.getHand() != EquipmentSlot.HAND) return;
+        if (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        String t = held(p);
+        if (t == null) return;
+        e.setCancelled(true);
+        switch (t) {
+            case "illuminati" -> {
+                if (!toggled.remove(p.getUniqueId())) toggled.add(p.getUniqueId());
+                visibility(p);
+                p.sendActionBar(Component.text("Um arrepio percorre sua espinha"));
+                sound(1);
+            }
+            case "espada" -> lightning(p);
+            case "orador" -> sound(16);
+        }
+    }
+
+    @EventHandler public void onSwap(PlayerSwapHandItemsEvent e) {
+        Player p = e.getPlayer();
+        String t = type(e.getOffHandItem()); // item que estava na mão principal
+        if (t == null) return;
+        e.setCancelled(true);
+        if (isStunned(p)) return;
+        boolean combo = p.isSneaking();
+        if (combo) sneaking.remove(p.getUniqueId()); // impede a habilidade de SHIFT
+        switch (t) {
+            case "illuminati" -> {
+                for (Player o : others(p)) {
+                    if (combo) title(o, "Você não está sozinho...");
+                    else {
+                        o.addPotionEffect(new PotionEffect(PotionEffectType.GLOWING, 600, 0));
+                        title(o, "ele te observa");
+                    }
+                }
+                sound(combo ? 14 : 7);
+            }
+            case "espada" -> {
+                if (combo) teleportBehind(p); else survival();
+            }
+            case "orador" -> sound(combo ? 13 : 2);
+        }
+    }
+
+    // SHIFT dispara ao soltar, se F não tiver sido usado
+    @EventHandler public void onSneak(PlayerToggleSneakEvent e) {
+        Player p = e.getPlayer();
+        if (e.isSneaking()) {
+            String t = held(p);
+            if (t != null) sneaking.put(p.getUniqueId(), t);
+            return;
+        }
+        String t = sneaking.remove(p.getUniqueId());
+        if (t == null || !t.equals(held(p)) || isStunned(p)) return;
+        switch (t) {
+            case "illuminati" -> curse(p);
+            case "espada" -> explode(p);
+            case "orador" -> sound(4);
+        }
+    }
+
+    // ---------- habilidades ----------
+    private void curse(Player p) {
+        if (!ready(p, "curse", getConfig().getDouble("illuminati.cooldown-segundos"))) return;
+        int ticks = getConfig().getInt("illuminati.duracao-efeitos-segundos") * 20;
+        for (String name : getConfig().getStringList("illuminati.efeitos")) {
+            PotionEffectType effect = Registry.EFFECT.get(NamespacedKey.minecraft(name));
+            if (effect != null)
+                for (Player o : others(p)) o.addPotionEffect(new PotionEffect(effect, ticks, 0));
+        }
+        sound(10);
+    }
+
+    private void survival() {
+        for (Player o : Bukkit.getOnlinePlayers()) {
+            if (o.getGameMode() == GameMode.SURVIVAL) continue;
+            o.setGameMode(GameMode.SURVIVAL);
+            o.sendMessage(Component.text("Um poder maior alterou seu modo de jogo", NamedTextColor.DARK_RED));
+        }
+        sound(19);
+    }
+
+    private void lightning(Player p) {
+        RayTraceResult hit = p.getWorld().rayTrace(p.getEyeLocation(), p.getEyeLocation().getDirection(),
+            getConfig().getDouble("espada.alcance-raio"), FluidCollisionMode.NEVER, true, 0.3, x -> !x.equals(p));
+        if (hit == null || !ready(p, "ray", getConfig().getDouble("espada.cooldown-raio-segundos"))) return;
+        p.getWorld().strikeLightning(hit.getHitPosition().toLocation(p.getWorld()));
+    }
+
+    private void explode(Player p) {
+        String base = "espada.explosao.";
+        if (!ready(p, "boom", getConfig().getDouble(base + "cooldown-segundos"))) return;
+        exploding = true;
+        try {
+            p.getWorld().createExplosion(p.getLocation(), (float) getConfig().getDouble(base + "potencia"),
+                false, getConfig().getBoolean(base + "quebrar-blocos"), p);
+        } finally { exploding = false; }
+    }
+
+    @EventHandler public void onExplosionDamage(EntityDamageEvent e) {
+        if (!exploding) return;
+        double damage = getConfig().getDouble("espada.explosao.dano");
+        if (damage <= 0) e.setCancelled(true); else e.setDamage(damage);
+    }
+
+    private void teleportBehind(Player p) {
+        Location from = p.getLocation();
+        // mesmo mundo tem prioridade; entre mundos, compara as coordenadas
+        Player target = others(p).stream().min(Comparator
+            .<Player>comparingInt(o -> o.getWorld().equals(p.getWorld()) ? 0 : 1)
+            .thenComparingDouble(o -> o.getLocation().toVector().distanceSquared(from.toVector())))
+            .orElse(null);
+        if (target == null) return;
+        p.teleportAsync(behind(target)).thenAccept(ok -> {
+            if (!ok) return;
+            BukkitTask old = temporary.remove(p.getUniqueId());
+            if (old != null) old.cancel();
+            temporary.put(p.getUniqueId(), Bukkit.getScheduler().runTaskLater(this, () -> {
+                temporary.remove(p.getUniqueId());
+                visibility(p);
+            }, 100));
+            visibility(p);
+            sound(17);
+        });
+    }
+
+    private Location behind(Player target) {
+        Location base = target.getLocation();
+        double yaw = Math.toRadians(base.getYaw());
+        Vector back = new Vector(Math.sin(yaw), 0, -Math.cos(yaw));
+        for (double distance : new double[] {1.5, 1, 2, 2.5})
+            for (int y : new int[] {0, 1, -1}) {
+                Location l = base.clone().add(back.clone().multiply(distance)).add(0, y, 0);
+                if (l.getBlock().isPassable() && !l.getBlock().isLiquid()
+                        && l.clone().add(0, 1, 0).getBlock().isPassable()
+                        && l.clone().add(0, -1, 0).getBlock().getType().isSolid()) return l;
+            }
+        return base; // sem espaço seguro atrás: vai até a posição do alvo
+    }
+
+    // ---------- invisibilidade ----------
+    private void visibility(Player p) {
+        boolean hide = toggled.contains(p.getUniqueId()) || temporary.containsKey(p.getUniqueId());
+        for (Player o : others(p)) {
+            if (hide) o.hidePlayer(this, p); else o.showPlayer(this, p);
+        }
+    }
+
+    @EventHandler public void onJoin(PlayerJoinEvent e) {
+        for (Player p : others(e.getPlayer()))
+            if (toggled.contains(p.getUniqueId()) || temporary.containsKey(p.getUniqueId()))
+                e.getPlayer().hidePlayer(this, p);
+    }
+
+    @EventHandler public void onQuit(PlayerQuitEvent e) {
+        Player p = e.getPlayer();
+        BukkitTask task = temporary.remove(p.getUniqueId());
+        if (task != null) task.cancel();
+        toggled.remove(p.getUniqueId());
+        sneaking.remove(p.getUniqueId());
+        stunned.remove(p.getUniqueId());
+        visibility(p);
+    }
+
+    // ---------- golpe e paralisia ----------
+    private boolean isStunned(Player p) {
+        return stunned.getOrDefault(p.getUniqueId(), 0) > Bukkit.getCurrentTick();
+    }
+
+    @EventHandler(ignoreCancelled = true) public void onAttack(EntityDamageByEntityEvent e) {
+        if (!(e.getDamager() instanceof Player p)) return;
+        if (isStunned(p)) { e.setCancelled(true); return; }
+        if (exploding || e.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK
+                || !"espada".equals(held(p)) || !(e.getEntity() instanceof Player victim)) return;
+        victim.getActivePotionEffects().forEach(x -> victim.removePotionEffect(x.getType()));
+        stunned.put(victim.getUniqueId(), Bukkit.getCurrentTick() + 5);
+    }
+
+    @EventHandler(ignoreCancelled = true) public void onMove(PlayerMoveEvent e) {
+        if (isStunned(e.getPlayer())) e.setCancelled(true); // posição e câmera
+    }
+
+    // item indestrutível também quando dropado
+    @EventHandler public void onItemSpawn(ItemSpawnEvent e) {
+        if (type(e.getEntity().getItemStack()) != null) {
+            e.getEntity().setInvulnerable(true);
+            e.getEntity().setUnlimitedLifetime(true);
+        }
+    }
+}
