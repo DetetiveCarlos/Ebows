@@ -2426,3 +2426,205 @@ public final class WitherSwordModule extends Feature {
     }
 }
 
+package br.com.arsenal.modules;
+
+import br.com.arsenal.*;
+import org.bukkit.*;
+import org.bukkit.block.Block;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.ItemDespawnEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemFlag;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.PotionMeta;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+import org.bukkit.potion.PotionType;
+import org.bukkit.scheduler.BukkitTask;
+
+import java.util.*;
+
+/** Alquimista, Construtor, Cozinheiro e Anticheat. */
+public final class ExtraRelicsModule extends Feature {
+
+    private static final NamespacedKey ID = key("relics", "relic_id");
+    private static final List<String> IDS = List.of("alquimista", "construtor", "cozinheiro", "anticheat");
+
+    /** Verdadeiro enquanto o Construtor coloca um bloco, para a protecao nao barrar. */
+    private static boolean placing;
+
+    private final Map<String, Long> cooldowns = new HashMap<>();
+
+    public ExtraRelicsModule(Arsenal plugin) {
+        super(plugin, "reliquias-extra");
+    }
+
+    public static boolean isPlacing() {
+        return placing;
+    }
+
+    @Override
+    public void registerItems() {
+        extra("alquimista", "§9Relíquia do Alquimista", Material.POTION,
+                List.of("§7Uma relíquia de poder alquímico.", "§7Concede diversos efeitos poderosos.",
+                        "§eCooldown: 5 minutos"));
+        extra("construtor", "§6Relíquia do Construtor", Material.REINFORCED_DEEPSLATE,
+                List.of("§7Permite construir com Reinforced Deepslate.", "§7O bloco não é consumido."));
+        extra("cozinheiro", "§6Relíquia do Cozinheiro", Material.GOLDEN_CARROT,
+                List.of("§7Uma refeição de poder extraordinário.", "§7Restaura fome e concede efeitos.",
+                        "§eCooldown: 30 segundos"));
+        extra("anticheat", color("&0&kAnticheatsword"), Material.DIAMOND_SWORD,
+                List.of("§7Remove efeitos do alvo por 10 segundos.", "§7Também retira o alvo do Criativo."));
+    }
+
+    private void extra(String id, String name, Material material, List<String> lore) {
+        register(id, name, ID, id, id, () -> {
+            ItemStack item = base(material, name, ID, id);
+            ItemMeta meta = item.getItemMeta();
+            meta.setLore(lore);
+            meta.setUnbreakable(true);
+            meta.addItemFlags(ItemFlag.HIDE_UNBREAKABLE, ItemFlag.HIDE_ATTRIBUTES);
+            if (meta instanceof PotionMeta potion) {
+                potion.setColor(Color.BLUE);
+                potion.setBasePotionType(PotionType.WATER);
+            }
+            if (id.equals("cozinheiro")) {
+                meta.addEnchant(Enchantment.UNBREAKING, 1, true);
+                meta.addItemFlags(ItemFlag.HIDE_ENCHANTS);
+            }
+            item.setItemMeta(meta);
+            return item;
+        });
+    }
+
+    private String extraOf(ItemStack item) {
+        CustomItem found = plugin.find(item);
+        return found != null && found.module() == this && plugin.isItemEnabled(found) ? found.id() : "";
+    }
+
+    private boolean cooling(Player p, String id) {
+        long end = cooldowns.getOrDefault(p.getUniqueId() + id, 0L);
+        long now = System.currentTimeMillis();
+        if (now >= end) return false;
+        p.sendMessage("§cAguarde " + ((end - now + 999) / 1000) + " segundos para usar novamente.");
+        return true;
+    }
+
+    private void cooldown(Player p, String id, int fallback) {
+        cooldowns.put(p.getUniqueId() + id,
+                System.currentTimeMillis() + config().getLong("irmandade." + id + ".cooldown", fallback) * 1000L);
+    }
+
+    private void effect(Player p, PotionEffectType type, int level, int seconds) {
+        if (level > 0 && seconds > 0) {
+            p.addPotionEffect(new PotionEffect(type, seconds * 20, level - 1, true, true, true));
+        }
+    }
+
+    @EventHandler
+    public void onUse(PlayerInteractEvent e) {
+        String id = extraOf(e.getItem());
+        if (id.isEmpty() || id.equals("anticheat")) return;
+        boolean blocked = e.useItemInHand() == Event.Result.DENY;
+        boolean right = e.getAction().isRightClick();
+        Player p = e.getPlayer();
+
+        if (id.equals("construtor")) {
+            if (e.getHand() != EquipmentSlot.HAND || !right || e.getClickedBlock() == null) return;
+            e.setCancelled(true);
+            if (!blocked) build(e, p);
+            return;
+        }
+        // Alquimista e Cozinheiro: a garrafa e a cenoura nunca sao usadas de verdade.
+        e.setCancelled(true);
+        if (blocked || !right || e.getHand() != EquipmentSlot.HAND || cooling(p, id)) return;
+        if (id.equals("alquimista")) alchemist(p);
+        else cook(p);
+    }
+
+    private void alchemist(Player p) {
+        int seconds = config().getInt("irmandade.alquimista.duration", 90);
+        Map<PotionEffectType, Integer> levels = new LinkedHashMap<>();
+        levels.put(PotionEffectType.STRENGTH, level("strength", 2));
+        levels.put(PotionEffectType.RESISTANCE, level("resistance", 4));
+        levels.put(PotionEffectType.HEALTH_BOOST, level("health_boost", 5));
+        levels.put(PotionEffectType.REGENERATION, level("regeneration", 2));
+        levels.put(PotionEffectType.SATURATION, level("saturation", 2));
+        levels.put(PotionEffectType.JUMP_BOOST, level("jump_boost", 3));
+        levels.put(PotionEffectType.SPEED, level("speed", 2));
+        levels.put(PotionEffectType.ABSORPTION, level("absorption", 5));
+        levels.put(PotionEffectType.FIRE_RESISTANCE, level("fire_resistance", 10));
+        levels.put(PotionEffectType.NIGHT_VISION, level("night_vision", 10));
+        levels.forEach((type, level) -> effect(p, type, level, seconds));
+        if (config().getBoolean("irmandade.alquimista.instant_heal", true)) p.setHealth(p.getMaxHealth());
+        cooldown(p, "alquimista", 300);
+        p.sendMessage("§9A energia alquímica percorre seu corpo!");
+    }
+
+    private int level(String name, int fallback) {
+        return config().getInt("irmandade.alquimista.effects." + name, fallback);
+    }
+
+    private void cook(Player p) {
+        String path = "irmandade.cozinheiro.";
+        effect(p, PotionEffectType.REGENERATION, config().getInt(path + "regeneration.level", 2),
+                config().getInt(path + "regeneration.duration", 10));
+        effect(p, PotionEffectType.ABSORPTION, config().getInt(path + "absorption.level", 4),
+                config().getInt(path + "absorption.duration", 20));
+        p.setFoodLevel(config().getInt(path + "food_level", 20));
+        p.setSaturation((float) config().getDouble(path + "saturation", 20.0));
+        cooldown(p, "cozinheiro", 30);
+        p.sendMessage("§6Você saboreou a Relíquia do Cozinheiro!");
+    }
+
+    private void build(PlayerInteractEvent e, Player p) {
+        Block clicked = e.getClickedBlock();
+        Block target = clicked.getRelative(e.getBlockFace());
+        if (!target.getType().isAir() || !target.getWorld().getWorldBorder().isInside(target.getLocation())) return;
+        BlockPlaceEvent place = new BlockPlaceEvent(target, target.getState(), clicked, e.getItem(), p,
+                true, EquipmentSlot.HAND);
+        placing = true;
+        try {
+            Bukkit.getPluginManager().callEvent(place);
+        } finally {
+            placing = false;
+        }
+        if (place.isCancelled() || !place.canBuild()) return;
+        target.setType(Material.REINFORCED_DEEPSLATE, false);
+        p.sendMessage("§6Bloco colocado pela Relíquia do Construtor!");
+    }
+
+    @EventHandler
+    public void onHit(EntityDamageByEntityEvent e) {
+        if (!(e.getDamager() instanceof Player attacker) || !(e.getEntity() instanceof Player target)) return;
+        if (!is(attacker.getInventory().getItemInMainHand(), "anticheat")) return;
+        int seconds = config().getInt("irmandade.anticheat.effect_removal.duration", 10);
+        int interval = Math.max(1, config().getInt("irmandade.anticheat.effect_removal.interval_ticks", 1));
+        boolean removeCreative = config().getBoolean("irmandade.anticheat.remove_creative_mode", true);
+        BukkitTask task = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
+            if (!target.isOnline()) return;
+            for (PotionEffect effect : target.getActivePotionEffects()) {
+                target.removePotionEffect(effect.getType());
+            }
+            if (removeCreative && target.getGameMode() == GameMode.CREATIVE) {
+                target.setGameMode(GameMode.SURVIVAL);
+            }
+        }, 0L, interval);
+        Bukkit.getScheduler().runTaskLater(plugin, task::cancel, seconds * 20L);
+    }
+
+    // Estas quatro reliquias tambem nao somem do chao com o tempo.
+    @EventHandler
+    public void onDespawn(ItemDespawnEvent e) {
+        CustomItem found = plugin.find(e.getEntity().getItemStack());
+        if (found != null && IDS.contains(found.id())
+                && config().getBoolean("protection.despawn", true)) e.setCancelled(true);
+    }
+}
